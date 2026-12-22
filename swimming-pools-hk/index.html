@@ -21,7 +21,7 @@
   <header class="hero">
     <div class="hero-eyebrow">myexample.work</div>
     <h1>LCSD <em>Swimming Pools</em><br>Status</h1>
-    <p class="hero-sub">Opening status for LCSD public swimming pools across Hong Kong. Facility-level availability, session times, and maintenance notices — computed from LCSD schedule data.</p>
+    <p class="hero-sub">Opening status for LCSD public swimming pools across Hong Kong. Facility-level availability, session times, public holiday and Lunar New Year closures, maintenance notices, and live admission counts — computed from LCSD schedule data and the live admission feed.</p>
     <div class="hero-meta">
       <span class="hero-badge">Client-side</span>
       <span class="hero-badge">LCSD Data</span>
@@ -98,6 +98,7 @@ let indexData       = null;
 let allPools        = [];
 let facilityClasses = [];
 let holidaySet      = new Set();   // "YYYY-M-D" strings for fast lookup
+let lnySet          = new Set();   // "YYYY-M-D" of the first three days of Lunar New Year (all pools closed)
 let admissionMap    = new Map();   // swpId → live admission entry
 let admissionTime   = null;        // "HH:MM" the admission snapshot was captured
 let filterStatus    = "all";
@@ -257,6 +258,7 @@ async function loadAll()
     holidaySet = new Set(
       (holidayJson.holidays || []).map(h => `${h.year}-${h.month}-${h.date}`)
     );
+    lnySet = buildLnySet(holidayJson.holidays || []);
   }
   catch (e)
   {
@@ -313,8 +315,8 @@ async function fetchPool(id)
     const res  = await fetch(POOL_URL(id));
     if (!res.ok) return null;
     const data = await res.json();
-    data._status     = computePoolStatus(data);
-    const { openFids, tcReasons, upcomingTcs } = computeOpenFids(data);
+    const { status, openFids, tcReasons, upcomingTcs } = evaluatePool(data);
+    data._status      = status;
     data._openFids    = openFids;
     data._tcReasons   = tcReasons;
     data._upcomingTcs = upcomingTcs;
@@ -326,15 +328,26 @@ async function fetchPool(id)
 
 // ── Status computation ────────────────────────────────────
 
-function inDateRange(from, until)
+/** Per-day facts used to resolve a schedule: weekday, month*100+day, holiday flags. */
+function dayContext(date)
+{
+  const key = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+  return {
+    dow:     date.getDay(),
+    md:      (date.getMonth() + 1) * 100 + date.getDate(),
+    holiday: holidaySet.has(key),
+    lny:     lnySet.has(key)
+  };
+}
+
+function inDateRange(from, until, md)
 {
   if (!from) return true;
   const start = from.month  * 100 + from.day;
   const end   = until.month * 100 + until.day;
-  const today = TODAY_MONTH * 100 + TODAY_DAY;
   return start <= end
-    ? today >= start && today <= end
-    : today >= start || today <= end;
+    ? md >= start && md <= end
+    : md >= start || md <= end;
 }
 
 function toH(hhmm)
@@ -350,190 +363,84 @@ function isHoliday(year, month0based, date)
   return holidaySet.has(`${year}-${month0based}-${date}`);
 }
 
-function computePoolStatus(pool)
+/**
+ * Build the set of Lunar New Year closure days from the holiday list.
+ * LCSD closes every pool for the first three days of Lunar New Year. The feed only lists
+ * the days that are public holidays (the first day may be a Sunday and absent, with the
+ * fourth day listed instead), so each named day is walked back to day one and the three
+ * days from there are the closure.
+ */
+function buildLnySet(holidays)
 {
-  // Build HKT datetime string manually — toISOString() returns UTC regardless of how
-  // the Date was constructed, so it cannot be used for HKT comparisons.
-  const pad    = n => String(n).padStart(2, "0");
-  const nowHkt = hktNow.getFullYear() + "-"
-               + pad(hktNow.getMonth() + 1) + "-"
-               + pad(hktNow.getDate())      + "T"
-               + pad(hktNow.getHours())     + ":"
-               + pad(hktNow.getMinutes());
-
-  // Whole-pool temporary closure
-  // facility_ids === null means all facilities → whole pool closed.
-  // A non-null list only closes specific facilities; that is handled per-facility
-  // in computeOpenFids, not here.
-  for (const tc of (pool.schedule.temporary_closures || []))
+  const ordinals = [
+    [/lunar new year.{0,3}s day|first day of lunar new year/i, 1],
+    [/second day of lunar new year/i, 2],
+    [/third day of lunar new year/i,  3],
+    [/fourth day of lunar new year/i, 4]
+  ];
+  const set = new Set();
+  for (const h of holidays)
   {
-    if (tc.facility_ids !== null) continue;
-    if (nowHkt >= tc.start.slice(0, 16) && nowHkt <= tc.end.slice(0, 16))
-      return { open: false, tag: "Temporary Closure" };
-  }
-
-  // Whole-pool annual maintenance
-  for (const am of (pool.schedule.annual_maintenance || []))
-  {
-    if (am.facility_ids !== null) continue;
-    const start   = am.start_month * 100 + am.start_day;
-    const end     = am.end_month   * 100 + am.end_day;
-    const today   = TODAY_MONTH * 100 + TODAY_DAY;
-    const inMaint = start <= end
-      ? today >= start && today <= end
-      : today >= start || today <= end;
-    if (inMaint) return { open: false, tag: "Annual Maintenance" };
-  }
-
-  // Sessions for today
-  const sessions = (pool.schedule.sessions || []).filter(s =>
-    s.days.includes(TODAY_DOW) && inDateRange(s.valid_from, s.valid_until)
-  );
-
-  // TODO: certain pools close entirely on public holidays — that closure logic will
-  // be applied here once confirmed by the data source.
-  if (sessions.length === 0) return { open: false, tag: "No Session Today" };
-
-  // Weekly cleansing — runs from 10:00 to the end of session 2 (slot with session === 2).
-  // The pool reopens for session 3.
-  // If the primary cleansing day falls on a public holiday, use the alternative day instead.
-  // If the alternative also falls on a public holiday (rare), no cleansing is applied that week.
-  if (pool.weekly_cleansing_day)
-  {
-    const todayIsHoliday = isHoliday(
-      hktNow.getFullYear(), hktNow.getMonth(), hktNow.getDate()
-    );
-
-    // Determine which cleansing day applies today
-    const primaryDay     = pool.weekly_cleansing_day.primary;
-    const alternativeDay = pool.weekly_cleansing_day.alternative;
-
-    const primaryIsToday     = TODAY_DOW === primaryDay;
-    const alternativeIsToday = TODAY_DOW === alternativeDay;
-
-    // Cleansing applies if:
-    // — today is the primary day AND today is not a public holiday, OR
-    // — today is the alternative day AND the primary day this week falls on a public holiday
-    //   (we approximate "primary falls on a holiday this week" by checking if today is the
-    //   alternative AND today itself is not a holiday)
-    const cleansingApplies =
-      (primaryIsToday && !todayIsHoliday) ||
-      (alternativeIsToday && !todayIsHoliday && (() =>
-      {
-        // Check if the primary day this week is a holiday by computing its date
-        const daysFromPrimary = (primaryDay - TODAY_DOW + 7) % 7 || 7;
-        const primaryDate = new Date(hktNow);
-        primaryDate.setDate(hktNow.getDate() - (7 - daysFromPrimary) % 7);
-        // If today DOW > primaryDay, primary was earlier this week
-        const diff = primaryDay - TODAY_DOW;
-        const primaryThisWeek = new Date(hktNow);
-        primaryThisWeek.setDate(hktNow.getDate() + diff);
-        return isHoliday(
-          primaryThisWeek.getFullYear(),
-          primaryThisWeek.getMonth(),
-          primaryThisWeek.getDate()
-        );
-      })());
-
-    if (cleansingApplies)
+    const hit = ordinals.find(([re]) => re.test(h.name || ""));
+    if (!hit) continue;
+    for (let i = 0; i < 3; i++)
     {
-      const CLEANSING_START    = 10;     // 10:00 HKT
-      const CLEANSING_START_STR = "10:00";
-
-      const slot1 = sessions
-        .flatMap(s => s.slots || [])
-        .find(sl => sl.session === 1);
-
-      const slot2 = sessions
-        .flatMap(s => s.slots || [])
-        .find(sl => sl.session === 2);
-
-      // Pool reopens at the open time of session 3, not the close of session 2
-      const slot3 = sessions
-        .flatMap(s => s.slots || [])
-        .find(sl => sl.session === 3);
-
-      // Before cleansing starts — pool is open but warn that cleansing begins at 10:00.
-      // Also layer the No Admission / Session Ends in 60 Minutes tags based on time to 10:00.
-      if (slot1 && TODAY_H >= toH(slot1.open) && TODAY_H < CLEANSING_START)
-      {
-        const minsToClean = (CLEANSING_START - TODAY_H) * 60;
-        let admissionTag = null;
-        if (minsToClean <= 30)       admissionTag = "No Admission";
-        else if (minsToClean <= 60)  admissionTag = "Session Ends in 60 Minutes";
-
-        // Show actual session 1 open time but cap the displayed close at 10:00
-        const displaySlot = { session: 1, open: slot1.open, close: CLEANSING_START_STR };
-        return {
-          open:         true,
-          tag:          "Weekly Cleansing Day",
-          secondaryTag: admissionTag,
-          slot:         displaySlot
-        };
-      }
-
-      // During cleansing window
-      if (slot2 && TODAY_H >= CLEANSING_START && TODAY_H < toH(slot2.close))
-        return { open: false, tag: "Weekly Cleansing", cleansingUntil: slot3 ? slot3.open : null };
+      const d = new Date(h.year, h.month, h.date - (hit[1] - 1) + i);
+      set.add(`${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`);
     }
   }
-
-  // All slots for today, sorted by open time — used for session break and end-of-day checks
-  const allTodaySlots = sessions
-    .flatMap(s => s.slots || [])
-    .sort((a, b) => toH(a.open) - toH(b.open));
-
-  // Inside an open slot right now?
-  for (const slot of allTodaySlots)
-  {
-    if (TODAY_H >= toH(slot.open) && TODAY_H < toH(slot.close))
-    {
-      const minsLeft = (toH(slot.close) - TODAY_H) * 60;
-      let tag = null;
-      if (minsLeft <= 30)       tag = "No Admission";
-      else if (minsLeft <= 60)  tag = "Session Ends in 60 Minutes";
-      return { open: true, tag, slot };
-    }
-  }
-
-  // Between sessions — a future slot exists today.
-  // Always "Session Break" since a real session is still coming regardless of time of day.
-  // Note: the weekly cleansing check above already fires and returns early during the
-  // cleansing window (10:00–end of session 2), so by the time we reach this point the
-  // nextSlot open time is guaranteed to be outside the cleansing window.
-  const nextSlot = allTodaySlots.find(sl => toH(sl.open) > TODAY_H);
-  if (nextSlot)
-    return { open: false, tag: "Session Break", nextOpen: nextSlot.open };
-
-  // All slots have passed for today — end of day.
-  // Look for first valid opening tomorrow to show reopen time.
-  // tomorrowFirst uses the raw slot open time (e.g. 06:30). On cleansing day, session 1
-  // still opens at 06:30 before cleansing starts at 10:00, so the shown time is accurate.
-  const tomorrowDow = (TODAY_DOW + 1) % 7;
-  const tomorrowSessions = (pool.schedule.sessions || []).filter(s =>
-    s.days.includes(tomorrowDow) && inDateRange(s.valid_from, s.valid_until)
-  );
-  const tomorrowFirst = tomorrowSessions
-    .flatMap(s => s.slots || [])
-    .sort((a, b) => toH(a.open) - toH(b.open))[0];
-
-  // TODAY_H < 6 means we are past midnight (0:00–5:59) — sessions today already exhausted
-  // but the next opening is still "today" from the user's perspective
-  const isPostMidnight = TODAY_H < 6;
-
-  return {
-    open:          false,
-    tag:           isPostMidnight ? "Opening Soon" : "End of Day",
-    nextOpen:      tomorrowFirst ? tomorrowFirst.open : null,
-    nextOpenLabel: isPostMidnight ? "Opens at" : "Tomorrow from"
-  };
+  return set;
 }
 
-function computeOpenFids(pool)
+/**
+ * Pick, for each facility, the session entry that governs it on the given day.
+ * Entries are filtered by weekday, date range and the public-holiday exclusion. A facility
+ * named in an entry's facility_ids beats an entry that applies to all facilities (null),
+ * so a pool whose hours differ per facility, or whose weekday trial scheme overrides the
+ * default, resolves per facility. Ties keep the order of the data.
+ * Returns Map<fid, entry>.
+ */
+function resolveSessions(pool, ctx, fids)
+{
+  const entries = (pool.schedule.sessions || []).filter(s =>
+    s.days.includes(ctx.dow)
+    && inDateRange(s.valid_from, s.valid_until, ctx.md)
+    && !(s.exclude_public_holidays && ctx.holiday)
+  );
+
+  const resolved = new Map();
+  for (const fid of fids)
+  {
+    const cands = entries
+      .filter(s => fid === null || s.facility_ids === null || s.facility_ids.includes(fid))
+      .sort((a, b) => (a.facility_ids === null) - (b.facility_ids === null));
+    if (cands.length) resolved.set(fid, cands[0]);
+  }
+  return resolved;
+}
+
+/** Unique slots across resolved entries, earliest first. */
+function slotsOf(resolved)
+{
+  const seen = new Map();
+  for (const entry of new Set(resolved.values()))
+    for (const sl of (entry.slots || []))
+      seen.set(`${sl.session}|${sl.open}|${sl.close}`, sl);
+  return [...seen.values()].sort((a, b) => toH(a.open) - toH(b.open));
+}
+
+/**
+ * Evaluate one pool right now: overall status, which facilities are open, and the
+ * temporary-closure information the card shows.
+ */
+function evaluatePool(pool)
 {
   const allFids = (pool.facilities || []).map(f => f.fid);
+  // A pool without a facility list is treated as a single unnamed facility (null).
+  const fids    = allFids.length ? allFids : [null];
 
-  // Build HKT datetime string (same reason as in computePoolStatus)
+  // Build HKT datetime string manually — toISOString() returns UTC regardless of how
+  // the Date was constructed, so it cannot be used for HKT comparisons.
   const pad    = n => String(n).padStart(2, "0");
   const nowHkt = hktNow.getFullYear() + "-"
                + pad(hktNow.getMonth() + 1) + "-"
@@ -560,7 +467,7 @@ function computeOpenFids(pool)
       // Active closure
       const reason = tc.reason_en || "Temporary Closure";
       const until  = "Until " + tcEnd.replace("T", " ");
-      (tc.facility_ids === null ? allFids : tc.facility_ids).forEach(f => tcClosed.set(f, { reason, until }));
+      (tc.facility_ids === null ? fids : tc.facility_ids).forEach(f => tcClosed.set(f, { reason, until }));
     }
     else if (tcStart > nowHkt)
     {
@@ -585,45 +492,164 @@ function computeOpenFids(pool)
     }
   }
 
+  const todayMd  = TODAY_MONTH * 100 + TODAY_DAY;
   const amClosed = new Set();
   for (const am of (pool.schedule.annual_maintenance || []))
   {
     const start   = am.start_month * 100 + am.start_day;
     const end     = am.end_month   * 100 + am.end_day;
-    const today   = TODAY_MONTH * 100 + TODAY_DAY;
     const inMaint = start <= end
-      ? today >= start && today <= end
-      : today >= start || today <= end;
+      ? todayMd >= start && todayMd <= end
+      : todayMd >= start || todayMd <= end;
     if (inMaint)
-      (am.facility_ids === null ? allFids : am.facility_ids).forEach(f => amClosed.add(f));
+      (am.facility_ids === null ? fids : am.facility_ids).forEach(f => amClosed.add(f));
   }
 
-  let sessionOpen = undefined;
-  for (const sess of (pool.schedule.sessions || []).filter(s =>
-    s.days.includes(TODAY_DOW) && inDateRange(s.valid_from, s.valid_until)
-  ))
+  const isClosed = fid => tcClosed.has(fid) || amClosed.has(fid);
+  const live     = fids.filter(fid => !isClosed(fid));
+  const ctx      = dayContext(hktNow);
+
+  // Sessions for today, resolved per facility. Facilities that are closed (temporary closure
+  // or annual maintenance) take no part in the pool's opening hours.
+  const resolved   = resolveSessions(pool, ctx, live);
+  const todaySlots = slotsOf(resolved);
+  const remarks    = [...new Set([...new Set(resolved.values())].map(s => s.remark_en).filter(Boolean))];
+
+  const status = decideStatus();
+  status.remarks = remarks;
+
+  // Facilities open right now: not closed, and inside a slot of the session entry that governs them.
+  // The pool-level status already folds in cleansing, holiday and Lunar New Year closures.
+  const openFids = allFids.filter(fid =>
   {
-    for (const slot of (sess.slots || []))
+    if (!status.open || isClosed(fid)) return false;
+    const entry = resolved.get(fid);
+    return !!entry && (entry.slots || []).some(sl => TODAY_H >= toH(sl.open) && TODAY_H < toH(sl.close));
+  });
+
+  return { status, openFids, tcReasons: tcClosed, upcomingTcs };
+
+  function decideStatus()
+  {
+    // Whole-pool closure: every facility is closed, whether the closure names them all
+    // (facility_ids null) or lists each one.
+    if (live.length === 0)
+      return tcClosed.size > 0
+        ? { open: false, tag: "Temporary Closure" }
+        : { open: false, tag: "Annual Maintenance" };
+
+    // LCSD closes all pools on the first three days of Lunar New Year.
+    if (ctx.lny) return { open: false, tag: "Lunar New Year Closure" };
+
+    if (todaySlots.length === 0) return { open: false, tag: "No Session Today" };
+
+    // Weekly cleansing — runs from 10:00 to the end of session 2 (slot with session === 2).
+    // The pool reopens for session 3.
+    // If the primary cleansing day falls on a public holiday, use the alternative day instead.
+    // If the alternative also falls on a public holiday (rare), no cleansing is applied that week.
+    if (pool.weekly_cleansing_day)
+    {
+      const todayIsHoliday = ctx.holiday;
+
+      const primaryDay     = pool.weekly_cleansing_day.primary;
+      const alternativeDay = pool.weekly_cleansing_day.alternative;
+
+      const primaryIsToday     = TODAY_DOW === primaryDay;
+      const alternativeIsToday = TODAY_DOW === alternativeDay;
+
+      // Cleansing applies if:
+      // — today is the primary day AND today is not a public holiday, OR
+      // — today is the alternative day AND the primary day this week falls on a public holiday
+      const cleansingApplies =
+        (primaryIsToday && !todayIsHoliday) ||
+        (alternativeIsToday && !todayIsHoliday && (() =>
+        {
+          const diff = primaryDay - TODAY_DOW;
+          const primaryThisWeek = new Date(hktNow);
+          primaryThisWeek.setDate(hktNow.getDate() + diff);
+          return isHoliday(
+            primaryThisWeek.getFullYear(),
+            primaryThisWeek.getMonth(),
+            primaryThisWeek.getDate()
+          );
+        })());
+
+      if (cleansingApplies)
+      {
+        const CLEANSING_START     = 10;     // 10:00 HKT
+        const CLEANSING_START_STR = "10:00";
+
+        const slot1 = todaySlots.find(sl => sl.session === 1);
+        const slot2 = todaySlots.find(sl => sl.session === 2);
+        // Pool reopens at the open time of session 3, not the close of session 2
+        const slot3 = todaySlots.find(sl => sl.session === 3);
+
+        // Before cleansing starts — pool is open but warn that cleansing begins at 10:00.
+        // Also layer the No Admission / Session Ends in 60 Minutes tags based on time to 10:00.
+        if (slot1 && TODAY_H >= toH(slot1.open) && TODAY_H < CLEANSING_START)
+        {
+          const minsToClean = (CLEANSING_START - TODAY_H) * 60;
+          let admissionTag = null;
+          if (minsToClean <= 30)       admissionTag = "No Admission";
+          else if (minsToClean <= 60)  admissionTag = "Session Ends in 60 Minutes";
+
+          // Show actual session 1 open time but cap the displayed close at 10:00
+          const displaySlot = { session: 1, open: slot1.open, close: CLEANSING_START_STR };
+          return {
+            open:         true,
+            tag:          "Weekly Cleansing Day",
+            secondaryTag: admissionTag,
+            slot:         displaySlot
+          };
+        }
+
+        // During cleansing window
+        if (slot2 && TODAY_H >= CLEANSING_START && TODAY_H < toH(slot2.close))
+          return { open: false, tag: "Weekly Cleansing", cleansingUntil: slot3 ? slot3.open : null };
+      }
+    }
+
+    // Inside an open slot right now?
+    for (const slot of todaySlots)
     {
       if (TODAY_H >= toH(slot.open) && TODAY_H < toH(slot.close))
       {
-        sessionOpen = sess.facility_ids === null ? null : new Set(sess.facility_ids);
-        break;
+        const minsLeft = (toH(slot.close) - TODAY_H) * 60;
+        let tag = null;
+        if (minsLeft <= 30)       tag = "No Admission";
+        else if (minsLeft <= 60)  tag = "Session Ends in 60 Minutes";
+        return { open: true, tag, slot };
       }
     }
-    if (sessionOpen !== undefined) break;
+
+    // Between sessions — a future slot exists today.
+    // The weekly cleansing check above has already returned during the cleansing window,
+    // so the next slot's open time is outside it.
+    const nextSlot = todaySlots.find(sl => toH(sl.open) > TODAY_H);
+    if (nextSlot)
+      return { open: false, tag: "Session Break", nextOpen: nextSlot.open };
+
+    // All slots have passed for today — end of day.
+    // Look for the first valid opening tomorrow to show the reopen time. On cleansing day,
+    // session 1 still opens before cleansing starts at 10:00, so the shown time is accurate.
+    const tomorrow    = new Date(hktNow);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    const tomorrowCtx = dayContext(tomorrow);
+    const tomorrowFirst = tomorrowCtx.lny
+      ? null
+      : slotsOf(resolveSessions(pool, tomorrowCtx, fids))[0];
+
+    // TODAY_H < 6 means we are past midnight (0:00–5:59) — sessions today already exhausted
+    // but the next opening is still "today" from the user's perspective
+    const isPostMidnight = TODAY_H < 6;
+
+    return {
+      open:          false,
+      tag:           isPostMidnight ? "Opening Soon" : "End of Day",
+      nextOpen:      tomorrowFirst ? tomorrowFirst.open : null,
+      nextOpenLabel: isPostMidnight ? "Opens at" : "Tomorrow from"
+    };
   }
-
-  // Return both the open fid list and the tc reasons map so callers can annotate the UI
-  const openFids = allFids.filter(fid =>
-  {
-    if (tcClosed.has(fid) || amClosed.has(fid)) return false;
-    if (sessionOpen === undefined) return false;
-    if (sessionOpen === null)      return true;
-    return sessionOpen.has(fid);
-  });
-
-  return { openFids, tcReasons: tcClosed, upcomingTcs };
 }
 
 // ── Render ────────────────────────────────────────────────
@@ -750,7 +776,7 @@ function buildPoolCard(pool, idx)
   // Session Break, End of Day, No Session Today) are suppressed here to avoid repetition.
   const SESSION_LINE_TAGS = new Set([
     "Weekly Cleansing", "Session Break", "Opening Soon",
-    "End of Day", "No Session Today", "Annual Maintenance"
+    "End of Day", "No Session Today", "Annual Maintenance", "Lunar New Year Closure"
   ]);
   const infoTag = pool._status.tag && !SESSION_LINE_TAGS.has(pool._status.tag)
     ? `<span class="badge-info">${esc(pool._status.tag)}</span>`
@@ -813,6 +839,10 @@ function buildPoolCard(pool, idx)
         <span>${esc(pool._status.tag || "Closed")}</span>
       </div>`;
   }
+
+  // Session remarks from the schedule entries in force today (lane reservations, trial schemes…)
+  const remarksHtml = (pool._status.remarks || [])
+    .map(r => `<div class="session-remark">${esc(r)}</div>`).join("");
 
   // Facilities — if classes are filtered, only show matching ones in the card
   let facilities = pool.facilities || [];
@@ -924,6 +954,7 @@ function buildPoolCard(pool, idx)
       </div>
     </div>
     ${sessionHtml}
+    ${remarksHtml}
     ${admissionHtml}
     <div>
       <div class="facilities-label">Facilities</div>
