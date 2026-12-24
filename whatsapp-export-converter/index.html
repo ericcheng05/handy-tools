@@ -683,8 +683,8 @@ function buildNamePicker(senders)
     btn.className    = 'wa-name-btn';
     btn.dataset.name = name;
     btn.innerHTML    = `
-      <span class="nb-avatar" style="background:${colour}">${avatarInitials(name)}</span>
-      <span class="nb-label">${name}</span>
+      <span class="nb-avatar" style="background:${colour}">${esc(avatarInitials(name))}</span>
+      <span class="nb-label">${esc(name)}</span>
       <span class="nb-check">✓</span>`;
     btn.addEventListener('click', () => selectName(name));
     namePicker.appendChild(btn);
